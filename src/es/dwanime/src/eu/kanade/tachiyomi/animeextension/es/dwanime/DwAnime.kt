@@ -27,6 +27,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.io.IOException
+import java.text.Normalizer
 import java.util.Locale
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -134,21 +135,21 @@ abstract class DwAnime :
 
     // One episode per "Capitulo N" row, whatever the version; the versions it exists in go to the scanlator
     private fun parseEpisodes(document: Document, animeUrl: String): List<SEpisode> {
-        val versions = linkedMapOf<String, MutableList<String>>()
+        val versions = linkedMapOf<String, Pair<Episode, MutableList<String>>>()
         document.select(ACCORDION_SELECTOR).forEach { accordion ->
             val version = versionOf(accordion.selectFirst("summary")?.text()) ?: return@forEach
             accordion.select("tr").forEach { row ->
-                val number = episodeNumber(row) ?: return@forEach
-                versions.getOrPut(number) { mutableListOf() }.add(version.label)
+                val episode = episodeOf(row) ?: return@forEach
+                versions.getOrPut(episode.key) { episode to mutableListOf() }.second.add(version.label)
             }
         }
         if (versions.isEmpty()) throw IOException("Could not find the episode list. Check if there are any in WebView.")
 
-        return versions.map { (number, labels) ->
+        return versions.values.map { (episode, labels) ->
             SEpisode.create().apply {
-                url = "${animeUrl.trimEnd('/')}/?ep=$number"
-                name = "Episodio $number"
-                episode_number = number.toFloatOrNull() ?: 0F
+                url = "${animeUrl.trimEnd('/')}/?ep=${episode.key}"
+                name = episode.name
+                episode_number = episode.number
                 scanlator = labels.distinct().joinToString()
             }
         }.sortedByDescending { it.episode_number }
@@ -159,7 +160,7 @@ abstract class DwAnime :
     // One Hoster per version and server named "SUB <server>" / "DUB <server>", with a file per quality
     override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val url = "$baseUrl${episode.url}".toHttpUrl()
-        val number = url.queryParameter("ep") ?: throw IOException("Episode not found")
+        val key = url.queryParameter("ep") ?: throw IOException("Episode not found")
         val document = client.get(url.newBuilder().removeAllQueryParameters("ep").build(), headers).use { it.asJsoup() }
         val dubLanguage = preferences.getString(PREF_DUB_KEY, PREF_DUB_DEFAULT)!!
 
@@ -167,7 +168,7 @@ abstract class DwAnime :
             val version = versionOf(accordion.selectFirst("summary")?.text())
                 ?.takeIf { it.type == TYPE_SUB || it.language == dubLanguage }
                 ?: return@flatMap emptyList()
-            val row = accordion.select("tr").firstOrNull { episodeNumber(it) == number } ?: return@flatMap emptyList()
+            val row = accordion.select("tr").firstOrNull { episodeOf(it)?.key == key } ?: return@flatMap emptyList()
 
             filesOf(row).groupBy({ it.first }, { it.second }).map { (server, files) ->
                 Hoster(hosterUrl = files.first().url, hosterName = "${version.type} $server", internalData = files.toJsonString())
@@ -267,27 +268,38 @@ abstract class DwAnime :
 
     private class Version(val type: String, val language: String, val label: String)
 
-    // The accordion title says the version ("Versión Latino", "Sub Español MP4 8bits"...); MKV 10-bit files are left out
+    // The accordion title says the version ("Versión Latino", "Sub Español MP4 8bits"...), typos included ("Audio Ltino");
+    // MKV 10-bit files are left out
     private fun versionOf(summary: String?): Version? {
         val title = summary?.lowercase(Locale.ROOT) ?: return null
         return when {
             "mkv" in title -> null
-            "latino" in title -> Version(TYPE_DUB, "LATINO", "LAT")
-            "castellano" in title -> Version(TYPE_DUB, "CASTELLANO", "CAS")
+            "castell" in title -> Version(TYPE_DUB, "CASTELLANO", "CAS")
+            LATINO_REGEX.containsMatchIn(title) -> Version(TYPE_DUB, "LATINO", "LAT")
             "sub" in title -> Version(TYPE_SUB, "JAPONES", "SUB")
             else -> null
         }
     }
 
-    private fun episodeNumber(row: Element): String? = EPISODE_REGEX.find(row.selectFirst(".chapter-td")?.text().orEmpty())
-        ?.groupValues?.get(1)?.removeSuffix(".0")
+    private class Episode(val key: String, val name: String, val number: Float)
+
+    // A "Capitulo N" row, or a movie / special row ("Película", "Especial") keyed by its label; the label spelling
+    // changes between versions ("Película" / "Pelicula"), so the key ignores accents and case
+    private fun episodeOf(row: Element): Episode? {
+        val label = row.selectFirst(".chapter-td")?.text()?.trim().orEmpty()
+        if (label.isEmpty() || SKIPPED_ROW_REGEX.containsMatchIn(label)) return null
+
+        val number = EPISODE_REGEX.find(label)?.groupValues?.get(1)?.toBigDecimalOrNull()?.stripTrailingZeros()?.toPlainString()
+        if (number != null) return Episode(number, "Episodio $number", number.toFloatOrNull() ?: 0F)
+        return Episode(Normalizer.normalize(label, Normalizer.Form.NFD).replace(NON_ALPHANUMERIC_REGEX, "").lowercase(Locale.ROOT), label, 1F)
+    }
 
     // ============================== Settings ==============================
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         screen.addListPreference(
             key = PREF_TYPE_KEY,
-            title = "Preferir SUB o DUB",
+            title = "Audio (SUB o DUB, lo cambia el switch de la app)",
             entries = TYPE_LIST,
             entryValues = TYPE_LIST,
             default = PREF_TYPE_DEFAULT,
@@ -329,6 +341,9 @@ abstract class DwAnime :
         private val QUALITIES = mapOf("HDL" to "720p", "HD" to "720p", "FHD" to "1080p")
 
         private val EPISODE_REGEX = Regex("""(?i)cap[ií]tulo\s*(\d+(?:\.\d+)?)""")
+        private val LATINO_REGEX = Regex("""l[a-z]{0,2}tino|\blat\b""")
+        private val SKIPPED_ROW_REGEX = Regex("""(?i)carpeta|enlace|vip|multi""")
+        private val NON_ALPHANUMERIC_REGEX = Regex("""[^A-Za-z0-9]""")
         private val LINK_REGEX = Regex(""""link":"([A-Za-z0-9+/=]+)"""")
         private val RESOLUTION_REGEX = Regex("""(\d{3,4})p""")
 
