@@ -3,8 +3,8 @@ package eu.kanade.tachiyomi.animeextension.es.veraninja
 import android.util.Base64
 import android.util.Log
 import androidx.preference.PreferenceScreen
-import aniyomi.lib.filemoonextractor.FilemoonExtractor
 import aniyomi.lib.doodextractor.DoodExtractor
+import aniyomi.lib.filemoonextractor.FilemoonExtractor
 import aniyomi.lib.luluextractor.LuluExtractor
 import aniyomi.lib.megaextractor.MegaExtractor
 import aniyomi.lib.mixdropextractor.MixDropExtractor
