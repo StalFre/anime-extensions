@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "VerAnime Ninja"
-    versionCode = 1
+    versionCode = 2
     contentWarning = ContentWarning.MIXED
     libVersion = "16"
 
@@ -26,5 +26,9 @@ dependencies {
     implementation(project(":lib:streamtapeextractor"))
     implementation(project(":lib:mixdropextractor"))
     implementation(project(":lib:playlistutils"))
+    implementation(project(":lib:luluextractor"))
+    implementation(project(":lib:doodextractor"))
+    implementation(project(":lib:okruextractor"))
+    implementation(project(":lib:megaextractor"))
     implementation(project(":lib:universalextractor"))
 }

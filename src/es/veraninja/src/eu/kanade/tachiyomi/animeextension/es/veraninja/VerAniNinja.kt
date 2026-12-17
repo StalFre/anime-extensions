@@ -4,8 +4,12 @@ import android.util.Base64
 import android.util.Log
 import androidx.preference.PreferenceScreen
 import aniyomi.lib.filemoonextractor.FilemoonExtractor
+import aniyomi.lib.doodextractor.DoodExtractor
+import aniyomi.lib.luluextractor.LuluExtractor
+import aniyomi.lib.megaextractor.MegaExtractor
 import aniyomi.lib.mixdropextractor.MixDropExtractor
 import aniyomi.lib.mp4uploadextractor.Mp4uploadExtractor
+import aniyomi.lib.okruextractor.OkruExtractor
 import aniyomi.lib.playlistutils.PlaylistUtils
 import aniyomi.lib.streamtapeextractor.StreamTapeExtractor
 import aniyomi.lib.streamwishextractor.StreamWishExtractor
@@ -65,6 +69,10 @@ abstract class VerAniNinja :
     private val mixDropExtractor by lazy { MixDropExtractor(client) }
     private val playlistUtils by lazy { PlaylistUtils(client, headers) }
     private val universalExtractor by lazy { UniversalExtractor(client) }
+    private val luluExtractor by lazy { LuluExtractor(client, headers) }
+    private val doodExtractor by lazy { DoodExtractor(client) }
+    private val okruExtractor by lazy { OkruExtractor(client) }
+    private val megaExtractor by lazy { MegaExtractor(client, headers) }
 
     // ============================== Catalog ===============================
 
@@ -95,8 +103,8 @@ abstract class VerAniNinja :
             val link = card.selectFirst("a[href*=/anime/], a[href*=/pelicula/]") ?: return@mapNotNull null
             SAnime.create().apply {
                 setUrlWithoutDomain(link.absUrl("href"))
-                title = card.selectFirst("h3.title, .title a")?.text() ?: return@mapNotNull null
-                thumbnail_url = card.selectFirst("img")?.absUrl("src")
+                title = card.selectFirst("h3, .title a")?.text()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                thumbnail_url = card.selectFirst("img")?.absUrl("src")?.replace("/w185/", "/w342/")
             }
         }
         return AnimesPage(animes, document.selectFirst(".pagination a:has(#nextpagination)") != null)
@@ -211,8 +219,9 @@ abstract class VerAniNinja :
 
             lang.items.mapNotNull { server ->
                 val url = unscramble(server.url, config.pk)
-                // The VOE mirrors change domain all the time, but their download link keeps the real one
-                val voeId = server.dl.takeIf { it.startsWith(VOE_DOWNLOAD) }?.substringAfterLast('/')
+                // VOE mirrors change domain all the time, but their download link keeps the real one
+                val voeId = server.dl.takeIf { it.isNotEmpty() }?.let { unscramble(it, config.pk) }
+                    ?.takeIf { it.startsWith(VOE_DOWNLOAD) }?.substringAfterLast('/')
                 val target = if (voeId != null) "https://voe.sx/e/$voeId" else url
                 if (target.toHttpUrlOrNull() == null) return@mapNotNull null
                 Hoster(hosterUrl = target, hosterName = "$type ${server.name}")
@@ -227,35 +236,62 @@ abstract class VerAniNinja :
 
     override fun List<Hoster>.sortHosters(): List<Hoster> {
         val type = preferences.getString(PREF_TYPE_KEY, PREF_TYPE_DEFAULT)!!
-        return sortedByDescending { it.hosterName.startsWith(type) }
+        // Servers with a dedicated extractor first: the generic one needs a WebView and is slow
+        return sortedWith(
+            compareByDescending<Hoster> { it.hosterName.startsWith(type) }
+                .thenBy { hostFamily(it.hosterUrl.toHttpUrl().host) == Family.OTHER },
+        )
     }
 
-    // The mirrors have random names, so they are told apart by known keywords of the name or the host
+    // Dispatch by host: the server names are not reliable (an "OK.ru" entry can be a Lulu mirror)
     override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val url = hoster.hosterUrl
         val type = hoster.hosterName.substringBefore(' ')
         val server = hoster.hosterName.substringAfter(' ')
-        val id = "${url.toHttpUrl().host} $server".lowercase(Locale.ROOT)
+        val host = url.toHttpUrl().host
         val prefix = "$type $server - "
 
         return try {
-            when {
-                "voe" in id -> voeExtractor.videosFromUrl(url, prefix)
-                "wish" in id || "vibuxer" in id -> streamWishExtractor.videosFromUrl(url) { "$prefix$it" }
-                "earnvid" in id || "morencius" in id || "vidhide" in id -> vidHideExtractor.videosFromUrl(url) { "$prefix$it" }
-                "filemo" in id -> filemoonExtractor.videosFromUrl(url, prefix = prefix, headers = headers)
-                "mp4upload" in id -> mp4uploadExtractor.videosFromUrl(url, headers, prefix)
-                "uqload" in id -> uqloadExtractor.videosFromUrl(url, prefix)
-                "streamtape" in id -> listOfNotNull(streamTapeExtractor.videoFromUrl(url, "$prefix$server"))
-                "mxdrop" in id || "mixdrop" in id -> mixDropExtractor.videosFromUrl(url, prefix = prefix)
-                "zilla-networks" in id -> playlistUtils.extractFromHls(url, videoNameGen = { "$prefix$it" })
-                else -> universalExtractor.videosFromUrl(url, headers, prefix = prefix)
+            when (hostFamily(host)) {
+                Family.VOE -> voeExtractor.videosFromUrl(url, prefix)
+                Family.WISH -> streamWishExtractor.videosFromUrl(url) { "$prefix$it" }
+                Family.VIDHIDE -> vidHideExtractor.videosFromUrl(url) { "$prefix$it" }
+                Family.FILEMOON -> filemoonExtractor.videosFromUrl(url, prefix = prefix, headers = headers)
+                Family.MP4UPLOAD -> mp4uploadExtractor.videosFromUrl(url, headers, prefix)
+                Family.UQLOAD -> uqloadExtractor.videosFromUrl(url, prefix)
+                Family.STREAMTAPE -> listOfNotNull(streamTapeExtractor.videoFromUrl(url, "$prefix$server"))
+                Family.MIXDROP -> mixDropExtractor.videosFromUrl(url, prefix = prefix)
+                Family.LULU -> luluExtractor.videosFromUrl(url, prefix)
+                Family.DOOD -> doodExtractor.videosFromUrl(url, "$prefix$server")
+                Family.OKRU -> okruExtractor.videosFromUrl(url, prefix)
+                Family.MEGA -> megaExtractor.videosFromUrl(url, prefix)
+                Family.HLS -> playlistUtils.extractFromHls(url, videoNameGen = { "$prefix$it" })
+                Family.OTHER -> universalExtractor.videosFromUrl(url, headers, prefix = prefix)
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Log.w(TAG, "$server failed: ${e.message}")
             throw e
         }.distinctBy { it.videoUrl }
+    }
+
+    private enum class Family { VOE, WISH, VIDHIDE, FILEMOON, MP4UPLOAD, UQLOAD, STREAMTAPE, MIXDROP, LULU, DOOD, OKRU, MEGA, HLS, OTHER }
+
+    private fun hostFamily(host: String): Family = when {
+        "voe" in host -> Family.VOE
+        "wish" in host || host == "vibuxer.com" -> Family.WISH
+        "earnvid" in host || "morencius" in host || "vidhide" in host -> Family.VIDHIDE
+        "filemo" in host || host.startsWith("byse") -> Family.FILEMOON
+        "mp4upload" in host -> Family.MP4UPLOAD
+        "uqload" in host -> Family.UQLOAD
+        "streamtape" in host -> Family.STREAMTAPE
+        "mixdrop" in host || "mxdrop" in host -> Family.MIXDROP
+        "lulu" in host || host == "lplaygo.com" || host == "luplaylu.com" -> Family.LULU
+        "dood" in host -> Family.DOOD
+        host == "ok.ru" -> Family.OKRU
+        host == "mega.nz" -> Family.MEGA
+        "zilla-networks" in host -> Family.HLS
+        else -> Family.OTHER
     }
 
     override fun List<Video>.sortVideos(): List<Video> {
